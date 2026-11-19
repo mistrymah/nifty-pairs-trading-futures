@@ -53,6 +53,14 @@ def main():
         exit_b = float(row['exit_price_b'])
         pos_type = row['type']
         
+        # Guard against corrupt or zero prices
+        if entry_a <= 0 or entry_b <= 0:
+            continue
+        if exit_a <= 0:
+            exit_a = entry_a
+        if exit_b <= 0:
+            exit_b = entry_b
+        
         # Calculate quantities based on lots
         if pair in PAIRS:
             qty_a = LOTS_PER_LEG * PAIRS[pair]['lot_a']

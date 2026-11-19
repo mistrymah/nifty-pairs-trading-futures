@@ -122,11 +122,15 @@ def square_off_expired_positions(positions, pairs_config, fetcher=None):
                 try:
                     qa = fetcher.get_quote(pair_cfg['key_a'])
                     qb = fetcher.get_quote(pair_cfg['key_b'])
-                    # extract LTP
+                    # extract LTP (only accept valid positive prices)
                     for k, v in qa.get("data", {}).items():
-                        exit_price_a = float(v.get("last_price", exit_price_a))
+                        lp = float(v.get("last_price", 0.0))
+                        if lp > 0:
+                            exit_price_a = lp
                     for k, v in qb.get("data", {}).items():
-                        exit_price_b = float(v.get("last_price", exit_price_b))
+                        lp = float(v.get("last_price", 0.0))
+                        if lp > 0:
+                            exit_price_b = lp
                 except Exception:
                     pass
             
