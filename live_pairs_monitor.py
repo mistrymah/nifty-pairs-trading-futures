@@ -27,6 +27,9 @@ from rollover_engine import square_off_expired_positions, sync_pairs_config
 WINDOW = 50
 ENTRY_Z = 1.8
 EXIT_Z = 0.2
+STOP_Z = 3.5               # Hard Z-Score breakdown stop-loss (exit if spread diverges further)
+MAX_LOSS_INR = -8000.0     # Hard per-trade Rupee MTM stop-loss (prevents tail-risk blowups)
+MAX_SPREAD_BPS = 5.0       # Max allowed Bid-Ask spread per leg (5 bps = 0.05%) for new entries
 LOTS_PER_LEG = 1           # Trade 1 lot of futures per leg
 COST_PCT = 0.00005         # ~0.005% transaction fee rate (brokerage + STT for Futures)
 SCRIPT_DIR = Path(__file__).parent.resolve()
@@ -136,28 +139,53 @@ def load_positions():
         
     return positions
 
+def _extract_quote_metrics(quote_obj):
+    """Extract last_price, best bid, best ask, and bid-ask spread in bps from Upstox quote object."""
+    ltp = float(quote_obj.get("last_price", 0.0) or 0.0)
+    depth = quote_obj.get("depth", {}) or {}
+    buys = depth.get("buy", []) or []
+    sells = depth.get("sell", []) or []
+    bid = float(buys[0].get("price", 0.0) or 0.0) if buys else 0.0
+    ask = float(sells[0].get("price", 0.0) or 0.0) if sells else 0.0
+    if bid > 0 and ask > bid:
+        mid = (bid + ask) / 2.0
+        spread_bps = ((ask - bid) / mid) * 10000.0
+    else:
+        spread_bps = 999.0  # Missing or crossed/empty orderbook
+    return ltp, bid, ask, spread_bps
+
+
+def fetch_pair_quotes(fetcher, pair_config):
+    """Fetch live LTP and orderbook bid/ask quotes for both legs in the pair."""
+    keys_str = f"{pair_config['key_a']},{pair_config['key_b']}"
+    quote_data = fetcher.get_quote(keys_str)
+    data = quote_data.get("data", {}) or {}
+
+    qa = None
+    qb = None
+    key_a_colon = pair_config['key_a'].replace("|", ":")
+    key_b_colon = pair_config['key_b'].replace("|", ":")
+
+    for k, v in data.items():
+        tok = v.get("instrument_token", "")
+        if tok == pair_config['key_a'] or key_a_colon in k:
+            qa = v
+        elif tok == pair_config['key_b'] or key_b_colon in k:
+            qb = v
+
+    ltp_a, bid_a, ask_a, sbps_a = _extract_quote_metrics(qa or {})
+    ltp_b, bid_b, ask_b, sbps_b = _extract_quote_metrics(qb or {})
+    return {
+        "price_a": ltp_a, "bid_a": bid_a, "ask_a": ask_a, "spread_bps_a": sbps_a,
+        "price_b": ltp_b, "bid_b": bid_b, "ask_b": ask_b, "spread_bps_b": sbps_b,
+    }
+
+
 def fetch_pair_prices(fetcher, pair_config):
     """Fetch live prices for both stocks in the pair using Upstox get_quote API"""
     try:
-        keys_str = f"{pair_config['key_a']},{pair_config['key_b']}"
-        quote_data = fetcher.get_quote(keys_str)
-        data = quote_data.get("data", {})
-        
-        # Parse live price for stock A
-        price_a = 0.0
-        for k, v in data.items():
-            if pair_config['key_a'].replace("|", ":") in k:
-                price_a = float(v.get("last_price", 0))
-                break
-                
-        # Parse live price for stock B
-        price_b = 0.0
-        for k, v in data.items():
-            if pair_config['key_b'].replace("|", ":") in k:
-                price_b = float(v.get("last_price", 0))
-                break
-                
-        return price_a, price_b
+        q = fetch_pair_quotes(fetcher, pair_config)
+        return q["price_a"], q["price_b"]
     except Exception as e:
         # Fallback to get_option_quote
         try:
@@ -171,8 +199,8 @@ def fetch_pair_prices(fetcher, pair_config):
 
 def get_live_pairs_metrics(fetcher, pair_name, pair_config):
     """
-    Fetches historical 5m candles, pulls live quotes, 
-    and computes rolling mean, std, zscore, and current spread.
+    Fetches historical 5m candles, pulls live quotes + bid/ask depth,
+    and computes rolling mean, std, zscore, current spread, and liquidity gate.
     """
     # 1. Fetch historical 5m candles for both stocks (last 10 days to handle weekends/holidays)
     df_a = fetcher.get_historical(pair_config['key_a'], "5minute", days=10)
@@ -191,13 +219,29 @@ def get_live_pairs_metrics(fetcher, pair_name, pair_config):
     if len(df) < WINDOW:
         raise Exception("Not enough aligned historical candles.")
         
-    # 3. Pull live quotes
-    price_a, price_b = fetch_pair_prices(fetcher, pair_config)
+    # 3. Pull live quotes + bid/ask depth
+    try:
+        q = fetch_pair_quotes(fetcher, pair_config)
+    except Exception:
+        price_a, price_b = fetch_pair_prices(fetcher, pair_config)
+        q = {
+            "price_a": price_a, "bid_a": 0.0, "ask_a": 0.0, "spread_bps_a": 999.0,
+            "price_b": price_b, "bid_b": 0.0, "ask_b": 0.0, "spread_bps_b": 999.0,
+        }
+    price_a = q["price_a"]
+    price_b = q["price_b"]
     
     if price_a == 0.0 or price_b == 0.0:
         # Fallback to last historical close if market is closed or quote fails
         price_a = df['close_a'].iloc[-1]
         price_b = df['close_b'].iloc[-1]
+        
+    liquidity_ok = (
+        q["bid_a"] > 0 and q["ask_a"] > q["bid_a"] and
+        q["bid_b"] > 0 and q["ask_b"] > q["bid_b"] and
+        q["spread_bps_a"] <= MAX_SPREAD_BPS and
+        q["spread_bps_b"] <= MAX_SPREAD_BPS
+    )
         
     # Append the live tick to the candles list
     closes_a = list(df['close_a'])
@@ -218,6 +262,13 @@ def get_live_pairs_metrics(fetcher, pair_name, pair_config):
     return {
         "price_a": price_a,
         "price_b": price_b,
+        "bid_a": q["bid_a"] if q["bid_a"] > 0 else price_a,
+        "ask_a": q["ask_a"] if q["ask_a"] > 0 else price_a,
+        "spread_bps_a": q["spread_bps_a"],
+        "bid_b": q["bid_b"] if q["bid_b"] > 0 else price_b,
+        "ask_b": q["ask_b"] if q["ask_b"] > 0 else price_b,
+        "spread_bps_b": q["spread_bps_b"],
+        "liquidity_ok": liquidity_ok,
         "spread": current_spread,
         "mean": mean,
         "std": std,
@@ -226,6 +277,25 @@ def get_live_pairs_metrics(fetcher, pair_name, pair_config):
         "sell_z": ENTRY_Z,
         "exit_z": EXIT_Z
     }
+
+def _calc_pair_pnl(pair_name, pos_val, entry_a, entry_b, exit_a, exit_b):
+    """Compute gross PnL, net PnL (INR), and net return (%) for a pair trade."""
+    qty_a = LOTS_PER_LEG * PAIRS[pair_name]['lot_a'] if entry_a > 0 else 0.0
+    qty_b = LOTS_PER_LEG * PAIRS[pair_name]['lot_b'] if entry_b > 0 else 0.0
+    if pos_val == 1:
+        pnl_a = qty_a * (exit_a - entry_a)
+        pnl_b = qty_b * (entry_b - exit_b)
+    else:
+        pnl_a = qty_a * (entry_a - exit_a)
+        pnl_b = qty_b * (exit_b - entry_b)
+    gross_pnl = pnl_a + pnl_b
+    entry_value = (qty_a * entry_a) + (qty_b * entry_b)
+    exit_value = (qty_a * exit_a) + (qty_b * exit_b)
+    total_costs = (entry_value + exit_value) * COST_PCT
+    net_pnl_inr = gross_pnl - total_costs
+    pnl_pct = (net_pnl_inr / entry_value) * 100 if entry_value > 0 else 0.0
+    return gross_pnl, net_pnl_inr, pnl_pct
+
 
 def print_dashboard(positions, all_metrics):
     """Prints a beautiful formatted pairs trading console dashboard"""
@@ -236,7 +306,7 @@ def print_dashboard(positions, all_metrics):
     print(f"{BOLD}       NIFTY 50 LIVE PAIRS TRADING MONITOR (5m Z-SCORE)      {RESET}")
     print(f"{BOLD}============================================================{RESET}")
     print(f" Timestamp : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f" Parameters: Window={WINDOW}, Entry Z={ENTRY_Z}, Exit Z={EXIT_Z}")
+    print(f" Parameters: Window={WINDOW}, Entry Z={ENTRY_Z}, Exit Z={EXIT_Z}, Stop Z={STOP_Z}, Max Loss=Rs.{abs(MAX_LOSS_INR):.0f}, Max Bid-Ask={MAX_SPREAD_BPS:.1f}bps")
     print(f"============================================================{RESET}")
     
     # Loop pairs
@@ -262,21 +332,15 @@ def print_dashboard(positions, all_metrics):
             
         # Calculate P&L (INR Rupees and %)
         pnl_text = "N/A"
+        net_pnl_inr = 0.0
         if pos_val != 0:
-            qty_a = LOTS_PER_LEG * PAIRS[pair]['lot_a'] if pos_data['entry_price_a'] > 0 else 0.0
-            qty_b = LOTS_PER_LEG * PAIRS[pair]['lot_b'] if pos_data['entry_price_b'] > 0 else 0.0
-            if pos_val == 1:
-                pnl_a = qty_a * (metrics['price_a'] - pos_data['entry_price_a'])
-                pnl_b = qty_b * (pos_data['entry_price_b'] - metrics['price_b'])
-            else:
-                pnl_a = qty_a * (pos_data['entry_price_a'] - metrics['price_a'])
-                pnl_b = qty_b * (metrics['price_b'] - pos_data['entry_price_b'])
-            gross_pnl = pnl_a + pnl_b
-            entry_value = (qty_a * pos_data['entry_price_a']) + (qty_b * pos_data['entry_price_b'])
-            exit_value = (qty_a * metrics['price_a']) + (qty_b * metrics['price_b'])
-            total_costs = (entry_value + exit_value) * COST_PCT
-            net_pnl_inr = gross_pnl - total_costs
-            pnl_pct = (net_pnl_inr / entry_value) * 100 if entry_value > 0 else 0.0
+            exec_exit_a = metrics['bid_a'] if pos_val == 1 else metrics['ask_a']
+            exec_exit_b = metrics['ask_b'] if pos_val == 1 else metrics['bid_b']
+            _, net_pnl_inr, pnl_pct = _calc_pair_pnl(
+                pair, pos_val,
+                pos_data['entry_price_a'], pos_data['entry_price_b'],
+                exec_exit_a, exec_exit_b
+            )
             pnl_color = GREEN if net_pnl_inr >= 0 else RED
             pnl_text = f"{pnl_color}Rs. {net_pnl_inr:+.2f} ({pnl_pct:+.2f}%){RESET}"
             
@@ -284,22 +348,34 @@ def print_dashboard(positions, all_metrics):
         alert_text = f"{BOLD}HOLD / WAIT{RESET}"
         if pos_val == 0:
             if metrics['zscore'] < -ENTRY_Z:
-                alert_text = f"{GREEN}{BOLD}★★★ BUY SPREAD SIGNAL (Z < -{ENTRY_Z}) ★★★{RESET}"
+                if metrics['liquidity_ok']:
+                    alert_text = f"{GREEN}{BOLD}*** BUY SPREAD SIGNAL (Z < -{ENTRY_Z}) ***{RESET}"
+                else:
+                    alert_text = f"{YELLOW}{BOLD}[BLOCKED: WIDE BID-ASK A={metrics['spread_bps_a']:.1f}bps B={metrics['spread_bps_b']:.1f}bps]{RESET}"
             elif metrics['zscore'] > ENTRY_Z:
-                alert_text = f"{RED}{BOLD}★★★ SELL SPREAD SIGNAL (Z > {ENTRY_Z}) ★★★{RESET}"
+                if metrics['liquidity_ok']:
+                    alert_text = f"{RED}{BOLD}*** SELL SPREAD SIGNAL (Z > {ENTRY_Z}) ***{RESET}"
+                else:
+                    alert_text = f"{YELLOW}{BOLD}[BLOCKED: WIDE BID-ASK A={metrics['spread_bps_a']:.1f}bps B={metrics['spread_bps_b']:.1f}bps]{RESET}"
         else:
-            # Check exit
-            if pos_val == 1 and metrics['zscore'] >= EXIT_Z:
-                alert_text = f"{CYAN}{BOLD}⚡⚡⚡ EXIT SPREAD SIGNAL (Z >= {EXIT_Z}) ⚡⚡⚡{RESET}"
+            # Check stop-loss and target exits
+            if (pos_val == 1 and metrics['zscore'] <= -STOP_Z) or (pos_val == -1 and metrics['zscore'] >= STOP_Z):
+                alert_text = f"{RED}{BOLD}!!! HARD STOP LOSS (Z-SCORE >= {STOP_Z}) !!!{RESET}"
+            elif net_pnl_inr <= MAX_LOSS_INR:
+                alert_text = f"{RED}{BOLD}!!! HARD STOP LOSS (MTM <= Rs.{MAX_LOSS_INR:.0f}) !!!{RESET}"
+            elif pos_val == 1 and metrics['zscore'] >= EXIT_Z:
+                alert_text = f"{CYAN}{BOLD}EXIT SPREAD SIGNAL (Z >= {EXIT_Z}){RESET}"
             elif pos_val == -1 and metrics['zscore'] <= -EXIT_Z:
-                alert_text = f"{CYAN}{BOLD}⚡⚡⚡ EXIT SPREAD SIGNAL (Z <= -{EXIT_Z}) ⚡⚡⚡{RESET}"
+                alert_text = f"{CYAN}{BOLD}EXIT SPREAD SIGNAL (Z <= -{EXIT_Z}){RESET}"
                 
         # Layout rendering
+        liq_tag = f"{GREEN}LIQUID{RESET}" if metrics['liquidity_ok'] else f"{YELLOW}WIDE{RESET}"
         print(f" {BOLD}PAIR {idx}: {pair} (FUTURES){RESET}")
         exp_display = PAIRS[pair].get('expiry', '29-Sep-2026')
         print(f"   Prices    : {PAIRS[pair]['symbol_a']} = {metrics['price_a']:.2f} | {PAIRS[pair]['symbol_b']} = {metrics['price_b']:.2f} ({exp_display} Expiry)")
+        print(f"   Bid/Ask   : A={metrics['spread_bps_a']:.1f}bps ({metrics['bid_a']:.2f}/{metrics['ask_a']:.2f}) | B={metrics['spread_bps_b']:.1f}bps ({metrics['bid_b']:.2f}/{metrics['ask_b']:.2f}) [{liq_tag}]")
         print(f"   Spread    : {metrics['spread']:.4f} (Rolling Mean: {metrics['mean']:.4f})")
-        print(f"   Z-Score   : {z_color}{metrics['zscore']:+.2f}{RESET} (Entry Thresholds: {metrics['buy_z']:.1f} / {metrics['sell_z']:.1f})")
+        print(f"   Z-Score   : {z_color}{metrics['zscore']:+.2f}{RESET} (Entry: +/-{ENTRY_Z} | Exit: +/-{EXIT_Z} | Stop: +/-{STOP_Z})")
         print(f"   Position  : {pos_text}")
         if pos_val != 0:
             print(f"   Entry Info: Entry Spread = {pos_data['entry_spread']:.4f} (Time: {pos_data['entry_time']})")
@@ -395,72 +471,52 @@ def main():
                 pos_val = pos_data["position"]
                 
                 if pos_val == 0:
-                    if metrics['zscore'] < -ENTRY_Z:
-                        # Enter Long Spread
+                    if metrics['zscore'] < -ENTRY_Z and metrics['liquidity_ok']:
+                        # Enter Long Spread (Buy A at Ask / Sell B at Bid)
                         positions[pair_name] = {
                             "position": 1,
-                            "entry_price_a": metrics['price_a'],
-                            "entry_price_b": metrics['price_b'],
+                            "entry_price_a": metrics['ask_a'],
+                            "entry_price_b": metrics['bid_b'],
                             "entry_spread": metrics['spread'],
                             "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         }
                         save_positions(positions)
-                    elif metrics['zscore'] > ENTRY_Z:
-                        # Enter Short Spread
+                    elif metrics['zscore'] > ENTRY_Z and metrics['liquidity_ok']:
+                        # Enter Short Spread (Sell A at Bid / Buy B at Ask)
                         positions[pair_name] = {
                             "position": -1,
-                            "entry_price_a": metrics['price_a'],
-                            "entry_price_b": metrics['price_b'],
+                            "entry_price_a": metrics['bid_a'],
+                            "entry_price_b": metrics['ask_b'],
                             "entry_spread": metrics['spread'],
                             "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         }
                         save_positions(positions)
                 else:
-                    # Check exits
-                    if pos_val == 1 and metrics['zscore'] >= EXIT_Z:
-                        # Exit Long Spread
-                        qty_a = LOTS_PER_LEG * PAIRS[pair_name]['lot_a']
-                        qty_b = LOTS_PER_LEG * PAIRS[pair_name]['lot_b']
-                        pnl_a = qty_a * (metrics['price_a'] - pos_data['entry_price_a'])
-                        pnl_b = qty_b * (pos_data['entry_price_b'] - metrics['price_b'])
-                        gross_pnl = pnl_a + pnl_b
-                        entry_value = (qty_a * pos_data['entry_price_a']) + (qty_b * pos_data['entry_price_b'])
-                        exit_value = (qty_a * metrics['price_a']) + (qty_b * metrics['price_b'])
-                        total_costs = (entry_value + exit_value) * COST_PCT
-                        net_pnl_inr = gross_pnl - total_costs
-                        pnl_pct = (net_pnl_inr / entry_value) * 100
+                    # Realistic exit fill prices: Long A/Short B -> Sell A (bid) / Buy B (ask)
+                    exec_exit_a = metrics['bid_a'] if pos_val == 1 else metrics['ask_a']
+                    exec_exit_b = metrics['ask_b'] if pos_val == 1 else metrics['bid_b']
+                    _, net_pnl_inr, pnl_pct = _calc_pair_pnl(
+                        pair_name, pos_val,
+                        pos_data["entry_price_a"], pos_data["entry_price_b"],
+                        exec_exit_a, exec_exit_b
+                    )
+
+                    exit_reason = None
+                    if (pos_val == 1 and metrics['zscore'] <= -STOP_Z) or (pos_val == -1 and metrics['zscore'] >= STOP_Z):
+                        exit_reason = "STOP_LOSS_Z"
+                    elif net_pnl_inr <= MAX_LOSS_INR:
+                        exit_reason = "STOP_LOSS_MTM"
+                    elif (pos_val == 1 and metrics['zscore'] >= EXIT_Z) or (pos_val == -1 and metrics['zscore'] <= -EXIT_Z):
+                        exit_reason = "MEAN_REVERT"
+
+                    if exit_reason is not None:
+                        base_type = "LONG_SPREAD" if pos_val == 1 else "SHORT_SPREAD"
+                        trade_label = base_type if exit_reason == "MEAN_REVERT" else f"{base_type} ({exit_reason})"
                         log_pairs_trade(
-                            pair_name, "LONG_SPREAD", pos_data["entry_time"],
+                            pair_name, trade_label, pos_data["entry_time"],
                             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             pos_data["entry_price_a"], pos_data["entry_price_b"],
-                            metrics["price_a"], metrics["price_b"],
-                            pos_data["entry_spread"], metrics["spread"], pnl_pct
-                        )
-                        positions[pair_name] = {
-                            "position": 0,
-                            "entry_price_a": 0.0,
-                            "entry_price_b": 0.0,
-                            "entry_spread": 0.0,
-                            "entry_time": ""
-                        }
-                        save_positions(positions)
-                    elif pos_val == -1 and metrics['zscore'] <= -EXIT_Z:
-                        # Exit Short Spread
-                        qty_a = LOTS_PER_LEG * PAIRS[pair_name]['lot_a']
-                        qty_b = LOTS_PER_LEG * PAIRS[pair_name]['lot_b']
-                        pnl_a = qty_a * (pos_data['entry_price_a'] - metrics['price_a'])
-                        pnl_b = qty_b * (metrics['price_b'] - pos_data['entry_price_b'])
-                        gross_pnl = pnl_a + pnl_b
-                        entry_value = (qty_a * pos_data['entry_price_a']) + (qty_b * pos_data['entry_price_b'])
-                        exit_value = (qty_a * metrics['price_a']) + (qty_b * metrics['price_b'])
-                        total_costs = (entry_value + exit_value) * COST_PCT
-                        net_pnl_inr = gross_pnl - total_costs
-                        pnl_pct = (net_pnl_inr / entry_value) * 100
-                        log_pairs_trade(
-                            pair_name, "SHORT_SPREAD", pos_data["entry_time"],
-                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            pos_data["entry_price_a"], pos_data["entry_price_b"],
-                            metrics["price_a"], metrics["price_b"],
+                            exec_exit_a, exec_exit_b,
                             pos_data["entry_spread"], metrics["spread"], pnl_pct
                         )
                         positions[pair_name] = {
