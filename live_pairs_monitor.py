@@ -450,9 +450,9 @@ def main():
     
     print("Initializing Live Pairs Trading Monitor...")
     
-    # Initial automated expiry square-off & contract rollover
-    square_off_expired_positions(positions, PAIRS, fetcher)
+    # Sync active contract keys/expiries FIRST so stale hardcoded expiries don't trigger false EXPIRY_CLOSE on restart
     sync_pairs_config(PAIRS)
+    square_off_expired_positions(positions, PAIRS, fetcher)
     
     while True:
         try:
