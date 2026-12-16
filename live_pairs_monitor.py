@@ -32,9 +32,11 @@ BAR_INTERVAL = "60min"     # Hourly bars (fetched via 30minute Upstox candles + 
 WINDOW = 50                # 50 hourly bars (~7.5 trading days rolling lookback)
 ENTRY_Z = 2.0              # Enter mean-reversion spread at +/- 2.0 Z-Score
 MAX_ENTRY_Z = 4.0          # Do not open new trades on extreme gap spikes already near STOP_Z
-EXIT_Z = 0.0               # Hold to full statistical mean (Z = 0.0) to clear STT + slippage
+EXIT_Z = 0.2               # Exit near mean reversion (Long Z >= -0.2 / Short Z <= +0.2)
 STOP_Z = 4.5               # Hard Z-Score breakdown stop-loss
 MAX_LOSS_INR = -15000.0    # Hard per-trade Rupee MTM stop-loss (after Zerodha statutory taxes)
+TRAIL_ARM_INR = 5000.0     # Arm trailing profit lock once Net MTM reaches +Rs. 5,000
+TRAIL_KEEP_PCT = 0.60      # Lock at least 60% of peak Net MTM once armed (max 40% pullback)
 MIN_CORR = 0.40            # Minimum 50-hour rolling return correlation required to enter
 MAX_SPREAD_BPS = 5.0       # Max allowed live Bid-Ask spread per leg (5 bps = 0.05%) for new entries
 COOLDOWN_MINS = 120        # 2-hour cooldown after a stop-loss exit on that pair
@@ -153,12 +155,16 @@ def load_positions():
                 "entry_spread": 0.0,
                 "entry_time": "",
                 "expiry": cfg.get("expiry", ""),
-                "cooldown_until": ""
+                "cooldown_until": "",
+                "peak_net_inr": 0.0
             }
             updated = True
         else:
             if "cooldown_until" not in positions[pair]:
                 positions[pair]["cooldown_until"] = ""
+                updated = True
+            if "peak_net_inr" not in positions[pair]:
+                positions[pair]["peak_net_inr"] = 0.0
                 updated = True
             if "expiry" not in positions[pair] or (positions[pair]["position"] == 0 and positions[pair]["expiry"] != cfg.get("expiry", "")):
                 positions[pair]["expiry"] = cfg.get("expiry", "")
@@ -360,7 +366,7 @@ def print_dashboard(positions, all_metrics, market_status):
     print(f"{BOLD}      NIFTY 50 LIVE PAIRS TRADING MONITOR (1H Z-SCORE)      {RESET}")
     print(f"{BOLD}============================================================{RESET}")
     print(f" Timestamp : {now.strftime('%Y-%m-%d %H:%M:%S')} | Market: {market_status}")
-    print(f" Rules     : 1H W={WINDOW} | Entry=+/-{ENTRY_Z}..{MAX_ENTRY_Z} | Exit=+/-{EXIT_Z} | Stop=+/-{STOP_Z} or Rs.{MAX_LOSS_INR:.0f}")
+    print(f" Rules     : 1H W={WINDOW} | Entry=+/-{ENTRY_Z}..{MAX_ENTRY_Z} | Exit=+/-{EXIT_Z} | Trail=+{TRAIL_ARM_INR:.0f}({int(TRAIL_KEEP_PCT*100)}%) | Stop=+/-{STOP_Z} or Rs.{MAX_LOSS_INR:.0f}")
     print(f" Filters   : Corr >= {MIN_CORR:.2f} | Max Bid-Ask <= {MAX_SPREAD_BPS:.1f}bps | Cooldown={COOLDOWN_MINS}m | Real Zerodha Tax")
     print(f"============================================================{RESET}")
 
@@ -384,6 +390,7 @@ def print_dashboard(positions, all_metrics, market_status):
 
         pnl_text = "N/A"
         net_pnl_inr = 0.0
+        peak_net = float(pos_data.get("peak_net_inr", 0.0) or 0.0)
         if pos_val != 0:
             exec_exit_a = metrics['bid_a'] if pos_val == 1 else metrics['ask_a']
             exec_exit_b = metrics['ask_b'] if pos_val == 1 else metrics['bid_b']
@@ -392,8 +399,10 @@ def print_dashboard(positions, all_metrics, market_status):
                 pos_data['entry_price_a'], pos_data['entry_price_b'],
                 exec_exit_a, exec_exit_b
             )
+            peak_net = max(peak_net, net_pnl_inr)
             pnl_color = GREEN if net_pnl_inr >= 0 else RED
-            pnl_text = f"{pnl_color}Rs. {net_pnl_inr:+.2f} ({pnl_pct:+.2f}%){RESET}"
+            trail_str = f" | Peak: +Rs.{peak_net:.0f} (Floor: +Rs.{peak_net*TRAIL_KEEP_PCT:.0f})" if peak_net >= TRAIL_ARM_INR else ""
+            pnl_text = f"{pnl_color}Rs. {net_pnl_inr:+.2f} ({pnl_pct:+.2f}%){RESET}{trail_str}"
 
         alert_text = f"{BOLD}HOLD / WAIT{RESET}"
         if pos_val == 0:
@@ -422,8 +431,10 @@ def print_dashboard(positions, all_metrics, market_status):
                 alert_text = f"{RED}{BOLD}!!! HARD STOP LOSS (Z-SCORE >= {STOP_Z}) !!!{RESET}"
             elif net_pnl_inr <= MAX_LOSS_INR:
                 alert_text = f"{RED}{BOLD}!!! HARD STOP LOSS (MTM <= Rs.{MAX_LOSS_INR:.0f}) !!!{RESET}"
-            elif (pos_val == 1 and metrics['zscore'] >= EXIT_Z) or (pos_val == -1 and metrics['zscore'] <= -EXIT_Z):
-                alert_text = f"{CYAN}{BOLD}EXIT SPREAD SIGNAL (MEAN REVERSION Z -> {EXIT_Z}){RESET}"
+            elif peak_net >= TRAIL_ARM_INR and net_pnl_inr <= peak_net * TRAIL_KEEP_PCT:
+                alert_text = f"{GREEN}{BOLD}TRAILING PROFIT LOCK (Peak +Rs.{peak_net:.0f} -> +Rs.{net_pnl_inr:.0f}){RESET}"
+            elif (pos_val == 1 and metrics['zscore'] >= -EXIT_Z) or (pos_val == -1 and metrics['zscore'] <= EXIT_Z):
+                alert_text = f"{CYAN}{BOLD}EXIT SPREAD SIGNAL (MEAN REVERSION |Z| <= {EXIT_Z}){RESET}"
 
         liq_tag = f"{GREEN}LIQUID{RESET}" if metrics['liquidity_ok'] else f"{YELLOW}WIDE{RESET}"
         corr_tag = f"{GREEN}{metrics['corr']:.2f}{RESET}" if metrics['corr_ok'] else f"{RED}{metrics['corr']:.2f}{RESET}"
@@ -538,7 +549,8 @@ def main():
                                 "entry_spread": metrics['spread'],
                                 "entry_time": now.strftime("%Y-%m-%d %H:%M:%S"),
                                 "expiry": cfg.get("expiry", ""),
-                                "cooldown_until": ""
+                                "cooldown_until": "",
+                                "peak_net_inr": 0.0
                             }
                             save_positions(positions)
                         elif ENTRY_Z < metrics['zscore'] <= MAX_ENTRY_Z:
@@ -549,7 +561,8 @@ def main():
                                 "entry_spread": metrics['spread'],
                                 "entry_time": now.strftime("%Y-%m-%d %H:%M:%S"),
                                 "expiry": cfg.get("expiry", ""),
-                                "cooldown_until": ""
+                                "cooldown_until": "",
+                                "peak_net_inr": 0.0
                             }
                             save_positions(positions)
                 else:
@@ -561,12 +574,20 @@ def main():
                         exec_exit_a, exec_exit_b
                     )
 
+                    prev_peak = float(pos_data.get("peak_net_inr", 0.0) or 0.0)
+                    peak_net = max(prev_peak, net_pnl_inr)
+                    if peak_net > prev_peak:
+                        pos_data["peak_net_inr"] = peak_net
+                        save_positions(positions)
+
                     exit_reason = None
                     if (pos_val == 1 and metrics['zscore'] <= -STOP_Z) or (pos_val == -1 and metrics['zscore'] >= STOP_Z):
                         exit_reason = "STOP_LOSS_Z"
                     elif net_pnl_inr <= MAX_LOSS_INR:
                         exit_reason = "STOP_LOSS_MTM"
-                    elif (pos_val == 1 and metrics['zscore'] >= EXIT_Z) or (pos_val == -1 and metrics['zscore'] <= -EXIT_Z):
+                    elif peak_net >= TRAIL_ARM_INR and net_pnl_inr <= peak_net * TRAIL_KEEP_PCT:
+                        exit_reason = "TRAIL_PROFIT"
+                    elif (pos_val == 1 and metrics['zscore'] >= -EXIT_Z) or (pos_val == -1 and metrics['zscore'] <= EXIT_Z):
                         exit_reason = "MEAN_REVERT"
 
                     if exit_reason is not None:
@@ -590,7 +611,8 @@ def main():
                             "entry_spread": 0.0,
                             "entry_time": "",
                             "expiry": cfg.get("expiry", ""),
-                            "cooldown_until": cooldown_str
+                            "cooldown_until": cooldown_str,
+                            "peak_net_inr": 0.0
                         }
                         save_positions(positions)
 
